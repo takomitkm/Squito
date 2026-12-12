@@ -31,13 +31,13 @@ struct AudioArgs {
     #[arg(long, default_value = "assets/sounds/mosquito-whine.wav")]
     file: PathBuf,
     /// Static pan position, used when pan-start/pan-end are omitted.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pan: f32,
     /// Start pan for a sweep (-1 left, 0 center, +1 right).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pan_start: Option<f32>,
     /// End pan for a sweep (-1 left, 0 center, +1 right).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pan_end: Option<f32>,
     /// Master amplitude. Limited to 0.20; default is deliberately conservative.
     #[arg(long, default_value_t = 0.08)]
@@ -56,13 +56,13 @@ struct RenderArgs {
     #[arg(long)]
     output: PathBuf,
     /// Static pan position, used when pan-start/pan-end are omitted.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pan: f32,
     /// Start pan for a sweep (-1 left, 0 center, +1 right).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pan_start: Option<f32>,
     /// End pan for a sweep (-1 left, 0 center, +1 right).
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pan_end: Option<f32>,
     /// Master amplitude. Limited to 0.20; default is deliberately conservative.
     #[arg(long, default_value_t = 0.08)]
