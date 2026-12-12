@@ -1,0 +1,9 @@
+/target/
+/dist/
+/test-output/*.wav
+/test-output/*.json
+/assets/sounds/*.wav
+
+# Python caches
+__pycache__/
+*.py[cod]

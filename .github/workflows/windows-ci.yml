@@ -1,0 +1,83 @@
+name: Windows build and virtual audio validation
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (no audio device required)
+        run: cargo test --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets
+
+      - name: Build Windows x64 executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Download CC0 mosquito sound
+        shell: pwsh
+        run: ./scripts/fetch_asset.ps1
+
+      - name: Render virtual stereo test files
+        shell: pwsh
+        run: |
+          $exe = '.\target\x86_64-pc-windows-msvc\release\squito.exe'
+          New-Item -ItemType Directory -Force -Path test-output | Out-Null
+          & $exe render --file assets/sounds/mosquito-whine.wav --output test-output/left.wav --pan -1 --volume 0.08
+          if ($LASTEXITCODE -ne 0) { throw 'Left render failed' }
+          & $exe render --file assets/sounds/mosquito-whine.wav --output test-output/center.wav --pan 0 --volume 0.08
+          if ($LASTEXITCODE -ne 0) { throw 'Center render failed' }
+          & $exe render --file assets/sounds/mosquito-whine.wav --output test-output/right.wav --pan 1 --volume 0.08
+          if ($LASTEXITCODE -ne 0) { throw 'Right render failed' }
+          & $exe render --file assets/sounds/mosquito-whine.wav --output test-output/sweep.wav --pan-start -1 --pan-end 1 --volume 0.08
+          if ($LASTEXITCODE -ne 0) { throw 'Sweep render failed' }
+
+      - name: Validate WAV channel data
+        run: python scripts/validate_outputs.py --directory test-output --report test-output/validation.json
+
+      - name: Assemble distributable package
+        shell: pwsh
+        run: |
+          $package = 'dist/Squito-windows-x64'
+          New-Item -ItemType Directory -Force -Path $package, "$package/assets/sounds", "$package/validation" | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/squito.exe' "$package/Squito.exe"
+          Copy-Item 'assets/sounds/mosquito-whine.wav' "$package/assets/sounds/mosquito-whine.wav"
+          Copy-Item README.md, LICENSE, ASSETS.md "$package/"
+          Copy-Item test-output/*.wav, test-output/validation.json "$package/validation/"
+          Compress-Archive -Path "$package/*" -DestinationPath 'dist/Squito-windows-x64.zip' -Force
+
+      - name: Upload Windows build and virtual test outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Squito-windows-x64
+          path: dist/Squito-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Squito-windows-x64.zip
+          generate_release_notes: true
