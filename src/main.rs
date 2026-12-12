@@ -5,7 +5,11 @@ use clap::{Args, Parser, Subcommand};
 use squito::{audio, device, pan::PanSettings};
 
 #[derive(Debug, Parser)]
-#[command(name = "Squito", version, about = "Headless stereo mosquito-audio player")]
+#[command(
+    name = "Squito",
+    version,
+    about = "Headless stereo mosquito-audio player"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -68,7 +72,13 @@ struct RenderArgs {
     fade_ms: u32,
 }
 
-fn settings(pan: f32, pan_start: Option<f32>, pan_end: Option<f32>, volume: f32, fade_ms: u32) -> Result<PanSettings> {
+fn settings(
+    pan: f32,
+    pan_start: Option<f32>,
+    pan_end: Option<f32>,
+    volume: f32,
+    fade_ms: u32,
+) -> Result<PanSettings> {
     if pan_start.is_some() != pan_end.is_some() {
         bail!("--pan-start and --pan-end must be supplied together");
     }
@@ -76,7 +86,12 @@ fn settings(pan: f32, pan_start: Option<f32>, pan_end: Option<f32>, volume: f32,
         (Some(start), Some(end)) => (start, end),
         _ => (pan, pan),
     };
-    let settings = PanSettings { pan_start: start, pan_end: end, volume, fade_ms };
+    let settings = PanSettings {
+        pan_start: start,
+        pan_end: end,
+        volume,
+        fade_ms,
+    };
     settings.validate()?;
     Ok(settings)
 }
@@ -91,20 +106,41 @@ fn main() -> Result<()> {
             }
             for item in devices {
                 let default = if item.is_default { " [default]" } else { "" };
-                let status = if item.is_headphone { "HEADPHONE: yes" } else { "HEADPHONE: no" };
+                let status = if item.is_headphone {
+                    "HEADPHONE: yes"
+                } else {
+                    "HEADPHONE: no"
+                };
                 println!("{}{} — {} — {}", item.name, default, item.kind, status);
             }
         }
         Command::Play(args) => {
             let clip = audio::load_wav(&args.file)?;
-            let config = settings(args.pan, args.pan_start, args.pan_end, args.volume, args.fade_ms)?;
+            let config = settings(
+                args.pan,
+                args.pan_start,
+                args.pan_end,
+                args.volume,
+                args.fade_ms,
+            )?;
             audio::play_on_recognized_headphones(&clip, config)?;
         }
         Command::Render(args) => {
             let clip = audio::load_wav(&args.file)?;
-            let config = settings(args.pan, args.pan_start, args.pan_end, args.volume, args.fade_ms)?;
+            let config = settings(
+                args.pan,
+                args.pan_start,
+                args.pan_end,
+                args.volume,
+                args.fade_ms,
+            )?;
             audio::render_to_wav(&clip, &args.output, config)?;
-            println!("Rendered {} stereo frames at {} Hz to {}", clip.mono.len(), clip.sample_rate, args.output.display());
+            println!(
+                "Rendered {} stereo frames at {} Hz to {}",
+                clip.mono.len(),
+                clip.sample_rate,
+                args.output.display()
+            );
         }
     }
     Ok(())

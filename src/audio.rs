@@ -39,13 +39,17 @@ pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip> {
             let scale = 2_f32.powi(spec.bits_per_sample as i32 - 1);
             reader
                 .samples::<i32>()
-                .map(|sample| sample.map(|value| value as f32 / scale).map_err(anyhow::Error::from))
+                .map(|sample| {
+                    sample
+                        .map(|value| value as f32 / scale)
+                        .map_err(anyhow::Error::from)
+                })
                 .collect::<Result<Vec<_>>>()?
         }
     };
 
     let channels = spec.channels as usize;
-    if samples.len() % channels != 0 {
+    if !samples.len().is_multiple_of(channels) {
         bail!("WAV sample count is not aligned to its channel count");
     }
     let mono = if channels == 1 {
@@ -67,7 +71,11 @@ pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip> {
     })
 }
 
-pub fn render_to_wav(clip: &AudioClip, output: impl AsRef<Path>, settings: PanSettings) -> Result<()> {
+pub fn render_to_wav(
+    clip: &AudioClip,
+    output: impl AsRef<Path>,
+    settings: PanSettings,
+) -> Result<()> {
     settings.validate()?;
     let frames = render_stereo(&clip.mono, clip.sample_rate, settings);
     let spec = hound::WavSpec {
@@ -94,8 +102,10 @@ fn float_to_i16(value: f32) -> i16 {
 pub fn play_on_recognized_headphones(clip: &AudioClip, settings: PanSettings) -> Result<()> {
     settings.validate()?;
     let (device, name, kind) = recognized_default_headphone()?;
-    let supported = device.default_output_config().context("could not read default output configuration")?;
-    let config: StreamConfig = supported.clone().into();
+    let supported = device
+        .default_output_config()
+        .context("could not read default output configuration")?;
+    let config: StreamConfig = supported.into();
     let channels = config.channels as usize;
     if channels < 2 {
         bail!("recognized output has only {channels} channel(s); stereo output is required");
@@ -105,7 +115,12 @@ pub fn play_on_recognized_headphones(clip: &AudioClip, settings: PanSettings) ->
     let resampled = resample_linear(&clip.mono, clip.sample_rate, output_rate);
     let frames = render_stereo(&resampled, output_rate, settings);
     println!("Output: {name} [{kind}]");
-    println!("Format: {:?}, {} channels, {} Hz", supported.sample_format(), channels, output_rate);
+    println!(
+        "Format: {:?}, {} channels, {} Hz",
+        supported.sample_format(),
+        channels,
+        output_rate
+    );
     println!("Playing {:.2} s", frames.len() as f64 / output_rate as f64);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -114,27 +129,9 @@ pub fn play_on_recognized_headphones(clip: &AudioClip, settings: PanSettings) ->
         .context("could not install Ctrl+C handler")?;
 
     match supported.sample_format() {
-        SampleFormat::F32 => run_output::<f32>(
-            &device,
-            &config,
-            channels,
-            frames,
-            stop,
-        ),
-        SampleFormat::I16 => run_output::<i16>(
-            &device,
-            &config,
-            channels,
-            frames,
-            stop,
-        ),
-        SampleFormat::U16 => run_output::<u16>(
-            &device,
-            &config,
-            channels,
-            frames,
-            stop,
-        ),
+        SampleFormat::F32 => run_output::<f32>(&device, &config, channels, frames, stop),
+        SampleFormat::I16 => run_output::<i16>(&device, &config, channels, frames, stop),
+        SampleFormat::U16 => run_output::<u16>(&device, &config, channels, frames, stop),
         format => bail!("unsupported output sample format: {format:?}"),
     }
 }
@@ -191,4 +188,3 @@ where
     stream.pause()?;
     Ok(())
 }
-

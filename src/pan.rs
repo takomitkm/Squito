@@ -83,8 +83,8 @@ pub fn resample_linear(input: &[f32], source_rate: u32, target_rate: u32) -> Vec
         return input.to_vec();
     }
 
-    let output_len = ((input.len() as u64 * target_rate as u64) / source_rate as u64)
-        .max(1) as usize;
+    let output_len =
+        ((input.len() as u64 * target_rate as u64) / source_rate as u64).max(1) as usize;
     let ratio = source_rate as f64 / target_rate as f64;
     (0..output_len)
         .map(|index| {
@@ -104,7 +104,12 @@ mod tests {
     use super::*;
 
     fn settings(start: f32, end: f32) -> PanSettings {
-        PanSettings { pan_start: start, pan_end: end, volume: 0.1, fade_ms: 0 }
+        PanSettings {
+            pan_start: start,
+            pan_end: end,
+            volume: 0.1,
+            fade_ms: 0,
+        }
     }
 
     #[test]
@@ -151,7 +156,9 @@ mod tests {
     fn renderer_produces_equal_channels_at_center() {
         let source = vec![0.5; 32];
         let center = render_stereo(&source, 48_000, settings(0.0, 0.0));
-        assert!(center.iter().all(|frame| (frame[0] - frame[1]).abs() < 1e-7));
+        assert!(center
+            .iter()
+            .all(|frame| (frame[0] - frame[1]).abs() < 1e-7));
     }
 
     #[test]

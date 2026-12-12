@@ -37,7 +37,7 @@ If the current default endpoint is not recognized, playback is refused. This avo
 
 ## Build
 
-Requires stable Rust and a Windows MSVC toolchain. Fetch the CC0 sound first:
+Requires stable Rust and a Windows MSVC toolchain. Fetch the licensed test sound first (CC BY-SA 4.0, Wikimedia Commons; see [ASSETS.md](ASSETS.md)):
 
 ```powershell
 ./scripts/fetch_asset.ps1
@@ -65,4 +65,4 @@ These checks validate the software-generated PCM data, classification rules, and
 - Windows 11 x64 first; other operating systems are intentionally deferred.
 - Current default output only; no live hot-plug watcher yet.
 - No random scheduler or hidden background persistence.
-- No network activity at runtime. The CI workflow downloads the CC0 test asset at build time.
+- No network activity at runtime. The CI workflow downloads the licensed test asset (CC BY-SA 4.0, Wikimedia Commons) at build time.

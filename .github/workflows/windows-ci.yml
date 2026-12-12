@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   windows-x64:
@@ -26,6 +27,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - name: Run unit tests (no audio device required)
         run: cargo test --all-targets
 
@@ -35,7 +39,7 @@ jobs:
       - name: Build Windows x64 executable
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Download CC0 mosquito sound
+      - name: Download licensed mosquito sound (Wikimedia Commons)
         shell: pwsh
         run: ./scripts/fetch_asset.ps1
 

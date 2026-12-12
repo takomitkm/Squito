@@ -48,7 +48,9 @@ pub fn name_looks_like_headphones(name: &str) -> bool {
 pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>> {
     let host = cpal::default_host();
     let default = host.default_output_device();
-    let devices = host.output_devices().context("could not enumerate output devices")?;
+    let devices = host
+        .output_devices()
+        .context("could not enumerate output devices")?;
     let mut result = Vec::new();
 
     for device in devices {
@@ -111,7 +113,10 @@ mod tests {
 
     #[test]
     fn explicit_non_headphone_types_are_not_overridden_by_name() {
-        assert!(!classify_device(DeviceType::Speaker, "Headphones (misreported name)"));
+        assert!(!classify_device(
+            DeviceType::Speaker,
+            "Headphones (misreported name)"
+        ));
         assert!(!classify_device(DeviceType::Handset, "USB Headset"));
     }
 
@@ -137,7 +142,11 @@ mod tests {
 
     #[test]
     fn name_fallback_does_not_guess_generic_audio_devices() {
-        for name in ["Speakers (Realtek Audio)", "USB Audio Device", "Digital Output"] {
+        for name in [
+            "Speakers (Realtek Audio)",
+            "USB Audio Device",
+            "Digital Output",
+        ] {
             assert!(!name_looks_like_headphones(name), "{name}");
         }
     }
