@@ -1,4 +1,5 @@
 # Squito
+<img width="744" height="1084" alt="image" src="https://github.com/user-attachments/assets/843c5bd0-6c2b-431f-92fd-6de58a8503ab" />
 
 A minimal, GUI-less Windows audio player prototype. Squito plays a short mosquito-buzz WAV through the current default output only when that endpoint is positively classified as **Headphones** or **Headset**. It supports equal-power stereo panning and continuous left/right sweeps.
 
