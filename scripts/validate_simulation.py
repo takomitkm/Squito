@@ -22,8 +22,9 @@ def main():
 
     report = json.loads(args.report.read_text(encoding="utf-8"))
 
-    assert report["events"] >= args.events, (
-        f"simulation produced {report['events']} events, expected at least {args.events}"
+    assert report["events"] == args.events, (
+        f"simulation produced {report['events']} events, expected exactly {args.events}; "
+        "a shortfall means the countdown timeline stalled"
     )
     assert report["invalid_plans"] == 0, f"invalid plans: {report['invalid_plans']}"
     assert report["overlaps"] == 0, f"overlapping events: {report['overlaps']}"

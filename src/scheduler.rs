@@ -9,20 +9,24 @@
 //! Timing is monotonic: the scheduler never reads the wall clock. The runtime
 //! loop measures elapsed time with [`std::time::Instant`] and feeds it to
 //! [`SchedulerState::advance`], which counts down a [`Duration`].
+//!
+//! [`simulate`] runs that same state machine and planner on a synthetic timeline:
+//! no waiting, no audio device. It is how CI exercises the scheduler end to end; it
+//! does not detect endpoints.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::audio::{self, AudioClip};
+use crate::audio::{self, frames_to_ms, ms_to_frames_ceil, ms_to_frames_floor, AudioClip};
 use crate::device;
 use crate::pan::PanSettings;
 
 /// Deterministic seed used by the `simulate` command when the user does not
 /// supply one, so that CI reports are reproducible across runs.
-pub const DEFAULT_SIMULATION_SEED: u64 = 0x5EED_C0FF_EE;
+pub const DEFAULT_SIMULATION_SEED: u64 = 0x005E_EDC0_FFEE;
 
 /// Number of candidate source offsets examined when preferring energetic
 /// sections of the recording.
@@ -35,6 +39,14 @@ const ENERGY_FLOOR: f64 = 0.5;
 
 /// Maximum master amplitude, matching the existing panning ceiling.
 pub const MAX_VOLUME: f32 = 0.20;
+
+/// Longest interval the planner can represent: intervals are drawn in whole
+/// milliseconds of a `u64`. Larger values are rejected, never wrapped.
+pub const MAX_INTERVAL: Duration = Duration::from_secs(u64::MAX / 1000);
+
+/// Longest device polling interval. A longer interval only delays detection of an
+/// endpoint change; it cannot make the scheduler misbehave.
+pub const MAX_POLL_MS: u64 = 60_000;
 
 /// Configuration for the continuous scheduler and the simulation harness.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,15 +64,25 @@ pub struct SchedulerConfig {
     /// Master amplitude, ceiling [`MAX_VOLUME`].
     pub volume: f32,
     /// Fade-in/fade-out duration in milliseconds (capped at 250).
-    pub fade_ms: u64,
+    pub fade_ms: u32,
 }
 
 impl SchedulerConfig {
     /// Validate configuration ranges. Invalid values are rejected rather than
     /// silently clamped.
     pub fn validate(&self) -> Result<()> {
+        // Intervals are drawn in whole milliseconds of a `u64`; a bound that does not
+        // fit would wrap silently instead of being reported.
+        if self.min_interval > MAX_INTERVAL || self.max_interval > MAX_INTERVAL {
+            bail!(
+                "intervals must not exceed {} seconds",
+                MAX_INTERVAL.as_secs()
+            );
+        }
+        // A zero-length interval cannot be told apart from a countdown that already
+        // fired, so it is rejected rather than treated as "immediately".
         if self.min_interval.is_zero() {
-            bail!("min-interval must be at least 1 second");
+            bail!("min-interval must be at least 1 millisecond");
         }
         if self.max_interval < self.min_interval {
             bail!("max-interval must be greater than or equal to min-interval");
@@ -74,8 +96,8 @@ impl SchedulerConfig {
         if self.poll_ms == 0 {
             bail!("poll-ms must be at least 1");
         }
-        if self.poll_ms > 60_000 {
-            bail!("poll-ms must not exceed 60000");
+        if self.poll_ms > MAX_POLL_MS {
+            bail!("poll-ms must not exceed {MAX_POLL_MS}");
         }
         if !self.volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&self.volume) {
             bail!("volume must be between 0.0 and {MAX_VOLUME}");
@@ -85,26 +107,6 @@ impl SchedulerConfig {
         }
         Ok(())
     }
-}
-
-/// Ensure the configured maximum clip fits inside the source recording, so the
-/// planner can always produce a valid event plan. This rejects a configuration
-/// that cannot be satisfied instead of silently clamping it.
-pub fn validate_clip_range(
-    config: &SchedulerConfig,
-    sample_rate: u32,
-    source_len: usize,
-) -> Result<()> {
-    let max_frames = (config.max_clip_ms as u64 * sample_rate as u64) / 1000;
-    if max_frames as usize > source_len {
-        bail!(
-            "configured max clip ({} ms) is longer than the source recording ({} frames at {} Hz)",
-            config.max_clip_ms,
-            source_len,
-            sample_rate
-        );
-    }
-    Ok(())
 }
 
 /// Deterministic splitmix64 PRNG. Seeding with the same value reproduces the
@@ -211,8 +213,10 @@ pub struct EventPlan {
 /// prefer loud sections over silence; it never mutates the source clip.
 pub struct EventPlanner {
     config: SchedulerConfig,
-    sample_rate: u32,
     source_len: usize,
+    /// Inclusive range of clip lengths in whole frames. Every length in it maps to a
+    /// duration inside the configured clip range and fits inside the source.
+    clip_frames: (usize, usize),
     /// Prefix sums of squared samples: `energy_prefix[i]` is the total energy of
     /// `samples[0..i]`, so `energy_prefix[j] - energy_prefix[i]` is the energy of
     /// `samples[i..j]` in O(1).
@@ -221,40 +225,78 @@ pub struct EventPlanner {
 }
 
 impl EventPlanner {
-    pub fn new(config: SchedulerConfig, clip: &AudioClip, rng: Rng) -> Self {
-        let mut energy_prefix = Vec::with_capacity(clip.mono.len() + 1);
+    /// Validate the configuration against the source and prepare the planner.
+    ///
+    /// A configuration that cannot be satisfied by this source is rejected here, so a
+    /// constructed planner can always produce a valid plan and never has to clamp.
+    pub fn new(config: SchedulerConfig, clip: &AudioClip, rng: Rng) -> Result<Self> {
+        config.validate()?;
+        if clip.mono.is_empty() {
+            bail!("source recording contains no audio samples");
+        }
+        let sample_rate = clip.sample_rate;
+        let source_len = clip.mono.len();
+
+        // Clip lengths are whole frames. Rounding the lower bound up and the upper
+        // bound down keeps every length in the range inside the configured milliseconds
+        // for any sample rate, including rates that do not divide 1000 evenly.
+        let ceil_min = ms_to_frames_ceil(config.min_clip_ms, sample_rate);
+        let floor_max = ms_to_frames_floor(config.max_clip_ms, sample_rate);
+        // When both bounds are equal and not a whole number of frames the range is
+        // empty; the nearest frame count (rounded half up) is the sensible length then.
+        let nearest = (u128::from(config.min_clip_ms) * u128::from(sample_rate) + 500) / 1000;
+        let (min_frames, max_frames) = if ceil_min <= floor_max {
+            (ceil_min, floor_max)
+        } else {
+            (nearest, nearest)
+        };
+        if min_frames == 0 || max_frames == 0 {
+            bail!("configured clip length rounds to zero frames at {sample_rate} Hz");
+        }
+        if max_frames > source_len as u128 {
+            bail!(
+                "configured max clip ({} ms) is longer than the source recording ({source_len} frames at {sample_rate} Hz)",
+                config.max_clip_ms
+            );
+        }
+        let frames =
+            |value: u128| usize::try_from(value).context("clip length in frames is out of range");
+        let clip_frames = (frames(min_frames)?, frames(max_frames)?);
+
+        let mut energy_prefix = Vec::with_capacity(source_len + 1);
         energy_prefix.push(0.0);
         let mut acc = 0.0_f64;
         for &sample in &clip.mono {
             acc += (sample as f64) * (sample as f64);
             energy_prefix.push(acc);
         }
-        Self {
+        Ok(Self {
             config,
-            sample_rate: clip.sample_rate,
-            source_len: clip.mono.len(),
+            source_len,
+            clip_frames,
             energy_prefix,
             rng,
-        }
+        })
     }
 
     pub fn config(&self) -> &SchedulerConfig {
         &self.config
     }
 
-    /// A fresh random wait between events, in `[min_interval, max_interval]`.
-    pub fn random_interval(&mut self) -> Duration {
-        let min_ms = self.config.min_interval.as_millis() as u64;
-        let max_ms = self.config.max_interval.as_millis() as u64;
-        Duration::from_millis(self.rng.range_inclusive(min_ms, max_ms))
+    /// Inclusive range of clip lengths in frames that every plan stays within.
+    pub fn clip_frame_range(&self) -> (usize, usize) {
+        self.clip_frames
     }
 
-    fn clip_frames_range(&self) -> (usize, usize) {
-        let min_frames = (self.config.min_clip_ms as u64 * self.sample_rate as u64 / 1000) as usize;
-        let max_frames = (self.config.max_clip_ms as u64 * self.sample_rate as u64 / 1000) as usize;
-        let max_frames = max_frames.min(self.source_len).max(1);
-        let min_frames = min_frames.min(max_frames).max(1);
-        (min_frames, max_frames)
+    /// A fresh random wait between events, in `[min_interval, max_interval]`.
+    ///
+    /// Both bounds are whole milliseconds; [`SchedulerConfig::validate`] guarantees
+    /// that they fit, so nothing is truncated here.
+    pub fn random_interval(&mut self) -> Duration {
+        let to_ms = |interval: Duration| u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        let min_ms = to_ms(self.config.min_interval);
+        let max_ms = to_ms(self.config.max_interval);
+        Duration::from_millis(self.rng.range_inclusive(min_ms, max_ms))
     }
 
     fn segment_energy(&self, start: usize, frames: usize) -> f64 {
@@ -294,12 +336,13 @@ impl EventPlanner {
     }
 
     /// Generate an independent randomized event plan. Returns `None` only when
-    /// the source cannot hold even the minimum clip.
+    /// the source cannot hold even the minimum clip, which a constructed planner
+    /// rules out.
     pub fn plan_event(&mut self) -> Option<EventPlan> {
         if self.source_len == 0 {
             return None;
         }
-        let (min_frames, max_frames) = self.clip_frames_range();
+        let (min_frames, max_frames) = self.clip_frames;
         if min_frames > self.source_len {
             return None;
         }
@@ -519,66 +562,190 @@ fn stats(values: &[u64]) -> Stats {
     }
 }
 
-/// Generate `events` deterministic event plans and summarize them. This opens no
-/// audio device and never blocks on real time, so it can run in CI.
+/// Polls a countdown may stay silent before the timeline is reported as invalid.
+///
+/// The bound keeps a state machine that never fires from turning the simulation into
+/// an endless wait.
+fn max_wait_steps(config: &SchedulerConfig) -> u64 {
+    let steps = config.max_interval.as_millis() / u128::from(config.poll_ms.max(1)) + 2;
+    u64::try_from(steps).unwrap_or(u64::MAX)
+}
+
+/// Whether `plan` keeps every promise: a clip inside the configured range and the
+/// source, a pan inside `[-1, 1]`, and a trajectory that matches its pattern.
+fn plan_is_valid(
+    plan: &EventPlan,
+    config: &SchedulerConfig,
+    clip: &AudioClip,
+    frame_range: (usize, usize),
+) -> bool {
+    let (min_frames, max_frames) = frame_range;
+    let clip_ms = frames_to_ms(plan.clip_frames, clip.sample_rate);
+    let pan_in_range = |value: f32| value.is_finite() && (-1.0..=1.0).contains(&value);
+    let (start, end) = plan.pan;
+    let trajectory_matches = match plan.pattern {
+        PanPattern::StaticLeft => start == -1.0 && end == -1.0,
+        PanPattern::StaticRight => start == 1.0 && end == 1.0,
+        PanPattern::LeftToRight => start < end,
+        PanPattern::RightToLeft => start > end,
+        // `[-0.3, 0.3]` drawn in `f64`; the `f32` value can land on the bound.
+        PanPattern::CenterJitter => {
+            (-0.3_f32 - f32::EPSILON..=0.3_f32 + f32::EPSILON).contains(&start)
+                && (-0.3_f32 - f32::EPSILON..=0.3_f32 + f32::EPSILON).contains(&end)
+        }
+    };
+    clip_ms >= config.min_clip_ms
+        && clip_ms <= config.max_clip_ms
+        && plan.clip_frames >= min_frames
+        && plan.clip_frames <= max_frames
+        && plan
+            .source_offset_frames
+            .checked_add(plan.clip_frames)
+            .is_some_and(|end_frame| end_frame <= clip.mono.len())
+        && pan_in_range(start)
+        && pan_in_range(end)
+        && trajectory_matches
+}
+
+/// What the simulation timeline needs from a countdown.
+///
+/// [`SchedulerState`] is the only implementation used outside the tests. The tests
+/// substitute deliberately broken countdowns to show that the timeline reports them,
+/// so a clean report is evidence and not just a check that never fires.
+trait Countdown {
+    /// Advance by `dt`, returning [`TimeAction::Fire`] when the armed interval is due.
+    fn advance(&mut self, dt: Duration) -> TimeAction;
+    /// Arm a fresh interval.
+    fn arm(&mut self, interval: Duration);
+}
+
+impl Countdown for SchedulerState {
+    fn advance(&mut self, dt: Duration) -> TimeAction {
+        SchedulerState::advance(self, dt)
+    }
+
+    fn arm(&mut self, interval: Duration) {
+        match self.phase() {
+            // The first interval: a recognized headphone has just been found.
+            Phase::Disabled => {
+                self.on_endpoint_change(true, interval);
+            }
+            // A later interval: the previous event has completed.
+            Phase::Scheduled => self.on_event_completed(interval),
+        }
+    }
+}
+
+/// Generate `events` deterministic event plans and summarize them.
+///
+/// The plans are produced by the same [`EventPlanner`] and [`SchedulerState`] that
+/// [`run`] uses, advanced on a synthetic monotonic clock: no real time passes and no
+/// audio device is opened, so this can run in CI. The one synthetic input is the
+/// device condition, a recognized headphone that is present throughout; endpoint
+/// detection is covered by the unit tests, not simulated here.
+///
+/// Besides every plan's own bounds, the timeline checks the two promises that keep
+/// events apart: a countdown fires only after its full interval, and it fires once.
 pub fn simulate(
     config: &SchedulerConfig,
     clip: &AudioClip,
     events: u64,
     seed: u64,
-) -> SimulationReport {
-    let mut planner = EventPlanner::new(config.clone(), clip, Rng::new(seed));
+) -> Result<SimulationReport> {
+    simulate_timeline(config, clip, events, seed, SchedulerState::new())
+}
 
-    let mut intervals_ms = Vec::with_capacity(events as usize);
-    let mut clip_ms_values = Vec::with_capacity(events as usize);
-    let mut offsets = Vec::with_capacity(events as usize);
+/// [`simulate`] over an explicit countdown. See [`Countdown`] for why it is a parameter.
+fn simulate_timeline<C: Countdown>(
+    config: &SchedulerConfig,
+    clip: &AudioClip,
+    events: u64,
+    seed: u64,
+    mut countdown: C,
+) -> Result<SimulationReport> {
+    let mut planner = EventPlanner::new(config.clone(), clip, Rng::new(seed))?;
+    let frame_range = planner.clip_frame_range();
+    let poll = Duration::from_millis(config.poll_ms);
+    let wait_limit = max_wait_steps(config);
+
+    // Synthetic device condition: a recognized headphone is the default output from
+    // the start and stays. Arming the countdown starts the first interval.
+    let mut armed = planner.random_interval();
+    let mut armed_at = Duration::ZERO;
+    countdown.arm(armed);
+
+    let mut now = Duration::ZERO;
+    let mut intervals_ms = Vec::new();
+    let mut clip_ms_values = Vec::new();
+    let mut offsets = Vec::new();
     let mut patterns = PatternCounts::default();
     let mut pan_min = f64::INFINITY;
     let mut pan_max = f64::NEG_INFINITY;
     let mut invalid_plans = 0u64;
     let mut overlaps = 0u64;
-    let mut prev_end_ms: Option<u64> = None;
 
     for _ in 0..events {
-        let interval_ms = planner.random_interval().as_millis() as u64;
-        intervals_ms.push(interval_ms);
-
-        match planner.plan_event() {
-            Some(plan) => {
-                let clip_ms = (plan.clip_frames as u64 * 1000) / clip.sample_rate as u64;
-                clip_ms_values.push(clip_ms);
-                offsets.push(plan.source_offset_frames);
-                patterns.record(plan.pattern);
-                pan_min = pan_min.min(plan.pan.0 as f64).min(plan.pan.1 as f64);
-                pan_max = pan_max.max(plan.pan.0 as f64).max(plan.pan.1 as f64);
-
-                let inside_source = plan.source_offset_frames + plan.clip_frames <= clip.mono.len();
-                if !inside_source
-                    || plan.clip_frames == 0
-                    || plan.pan.0 < -1.0
-                    || plan.pan.0 > 1.0
-                    || plan.pan.1 < -1.0
-                    || plan.pan.1 > 1.0
-                {
-                    invalid_plans += 1;
-                }
-
-                // Events are serialized: the next event starts only after the
-                // previous one completes plus its interval, so overlaps are
-                // structurally impossible; report the count anyway.
-                let start_ms = prev_end_ms.unwrap_or(0) + interval_ms;
-                let end_ms = start_ms + clip_ms;
-                if let Some(prev_end) = prev_end_ms {
-                    if start_ms < prev_end {
-                        overlaps += 1;
-                    }
-                }
-                prev_end_ms = Some(end_ms);
-            }
-            None => {
-                invalid_plans += 1;
+        // 1. Wait for the armed countdown, stepping it once per poll.
+        let mut fired = false;
+        for _ in 0..wait_limit {
+            now += poll;
+            if countdown.advance(poll) == TimeAction::Fire {
+                fired = true;
+                break;
             }
         }
+        if !fired {
+            // The countdown never fired. Report what was observed and stop rather
+            // than wait forever; the missing events fail validation.
+            invalid_plans += 1;
+            break;
+        }
+        // A countdown may not fire before the interval it was armed with has passed.
+        if now.saturating_sub(armed_at) < armed {
+            invalid_plans += 1;
+        }
+        intervals_ms.push(u64::try_from(armed.as_millis()).unwrap_or(u64::MAX));
+
+        // 2. Plan the event that is now due.
+        let plan = match planner.plan_event() {
+            Some(plan) => plan,
+            None => {
+                invalid_plans += 1;
+                armed = planner.random_interval();
+                armed_at = now;
+                countdown.arm(armed);
+                continue;
+            }
+        };
+        let clip_ms = frames_to_ms(plan.clip_frames, clip.sample_rate);
+        clip_ms_values.push(clip_ms);
+        offsets.push(plan.source_offset_frames);
+        patterns.record(plan.pattern);
+        pan_min = pan_min.min(plan.pan.0 as f64).min(plan.pan.1 as f64);
+        pan_max = pan_max.max(plan.pan.0 as f64).max(plan.pan.1 as f64);
+        if !plan_is_valid(&plan, config, clip, frame_range) {
+            invalid_plans += 1;
+        }
+
+        // 3. The event occupies the timeline until it ends. The countdown keeps
+        // ticking meanwhile and must stay quiet: it is spent until the event
+        // completes, so an event due now would overlap this one.
+        let length = Duration::from_millis(clip_ms);
+        let mut played = Duration::ZERO;
+        while played < length {
+            let step = (length - played).min(poll);
+            now += step;
+            played += step;
+            if countdown.advance(step) == TimeAction::Fire {
+                overlaps += 1;
+            }
+        }
+
+        // 4. The event is complete and the endpoint is still present: a new,
+        // independent interval starts now.
+        armed = planner.random_interval();
+        armed_at = now;
+        countdown.arm(armed);
     }
 
     if pan_min.is_infinite() {
@@ -599,18 +766,18 @@ pub fn simulate(
         offsets.iter().map(|&o| o as u64).sum::<u64>() as f64 / offsets.len() as f64
     };
 
-    SimulationReport {
-        events,
+    Ok(SimulationReport {
+        events: offsets.len() as u64,
         sample_rate: clip.sample_rate,
         source_frames: clip.mono.len(),
         config: ReportConfig {
-            min_interval_ms: config.min_interval.as_millis() as u64,
-            max_interval_ms: config.max_interval.as_millis() as u64,
+            min_interval_ms: u64::try_from(config.min_interval.as_millis()).unwrap_or(u64::MAX),
+            max_interval_ms: u64::try_from(config.max_interval.as_millis()).unwrap_or(u64::MAX),
             min_clip_ms: config.min_clip_ms,
             max_clip_ms: config.max_clip_ms,
             poll_ms: config.poll_ms,
             volume: config.volume,
-            fade_ms: config.fade_ms,
+            fade_ms: u64::from(config.fade_ms),
         },
         intervals_ms: stats(&intervals_ms),
         clip_duration_ms: stats(&clip_ms_values),
@@ -627,7 +794,7 @@ pub fn simulate(
         pan_max,
         invalid_plans,
         overlaps,
-    }
+    })
 }
 
 fn entropy_seed() -> u64 {
@@ -636,12 +803,98 @@ fn entropy_seed() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
+/// A wait rounded to whole seconds, as shown on the console.
+fn describe_wait(interval: Duration) -> String {
+    let seconds = (interval.as_millis() + 500) / 1000;
+    if seconds == 1 {
+        String::from("1 second")
+    } else {
+        format!("{seconds} seconds")
+    }
+}
+
+/// Sleep for one polling interval in short slices, so that Ctrl+C stays responsive
+/// while the scheduler waits, and report how long the wait really lasted.
+fn wait_poll(poll: Duration, stop: &AtomicBool) -> Duration {
+    const SLICE: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let remaining = poll.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(SLICE));
+    }
+    start.elapsed()
+}
+
+/// Remembers the last observed endpoint state so each transition is reported once.
+#[derive(Debug, Default)]
+struct EndpointMonitor {
+    /// `None` until the first endpoint has been observed.
+    eligible: Option<bool>,
+}
+
+enum Transition {
+    /// The default output became a recognized headphone.
+    Appeared,
+    /// The default output stopped being a recognized headphone.
+    Disappeared,
+    /// No change. `first_observation` marks the very first poll.
+    Unchanged { first_observation: bool },
+}
+
+impl EndpointMonitor {
+    fn observe(&mut self, eligible: bool) -> Transition {
+        match self.eligible.replace(eligible) {
+            // The first poll decides between "appeared" and "still waiting".
+            None if eligible => Transition::Appeared,
+            None => Transition::Unchanged {
+                first_observation: true,
+            },
+            Some(previous) if previous == eligible => Transition::Unchanged {
+                first_observation: false,
+            },
+            Some(true) => Transition::Disappeared,
+            Some(false) => Transition::Appeared,
+        }
+    }
+
+    /// Record that the endpoint was found gone outside of a regular poll.
+    fn mark_absent(&mut self) {
+        self.eligible = Some(false);
+    }
+}
+
+/// Console output of the scheduler, grouped into blocks.
+///
+/// Related lines (a detection and the wait it scheduled, an event and the wait that
+/// follows it) stay together; blocks are separated by a blank line.
+#[derive(Debug, Default)]
+struct Console {
+    blocks: u64,
+}
+
+impl Console {
+    /// Start a new block. Every block after the first is preceded by a blank line.
+    fn block(&mut self) {
+        if self.blocks > 0 {
+            println!();
+        }
+        self.blocks += 1;
+    }
+}
+
 /// Run the continuous scheduler in the foreground until Ctrl+C sets `stop`.
 ///
 /// This is the only function in this module that touches real audio hardware.
-/// It polls the default output endpoint every `poll_ms`, keeps an event
-/// scheduled while a recognized headphone is present, plays each event to
-/// completion, and schedules the next event only after the previous one ends.
+/// Each cycle it looks at the default output endpoint, lets one polling interval
+/// pass, and then asks the state machine whether an event is due. An event is kept
+/// scheduled while a recognized headphone is the default output; the next event is
+/// scheduled only after the previous one has ended.
+///
+/// A playback failure is reported and does not end the scheduler: it goes back to
+/// watching the endpoint.
 pub fn run(
     config: &SchedulerConfig,
     clip: &AudioClip,
@@ -649,126 +902,94 @@ pub fn run(
     seed: Option<u64>,
 ) -> Result<()> {
     let rng = Rng::new(seed.unwrap_or_else(entropy_seed));
-    let mut planner = EventPlanner::new(config.clone(), clip, rng);
-    let mut state = SchedulerState::new();
-    let mut last_eligible = false;
-    let mut initial_wait_printed = false;
-    let mut event_number = 0u64;
+    let mut planner = EventPlanner::new(config.clone(), clip, rng)?;
     let poll = Duration::from_millis(config.poll_ms);
+
+    let mut state = SchedulerState::new();
+    let mut monitor = EndpointMonitor::default();
+    let mut console = Console::default();
+    let mut event_number = 0u64;
 
     println!("Squito {}", env!("CARGO_PKG_VERSION"));
     println!("Running in foreground. Press Ctrl+C to stop.");
     println!();
 
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Sleep for one poll cycle in small slices so Ctrl+C stays responsive
-        // while we are waiting for the next event.
-        let cycle_start = Instant::now();
-        let mut slept = Duration::ZERO;
-        while slept < poll {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let step = (poll - slept).min(Duration::from_millis(50));
-            std::thread::sleep(step);
-            slept += step;
-        }
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let elapsed = cycle_start.elapsed();
-
+    while !stop.load(Ordering::Relaxed) {
+        // 1. Look at the default output endpoint and report what changed.
         let endpoint = device::current_default_endpoint();
-        let eligible = endpoint.is_headphone();
-
-        if eligible != last_eligible {
-            if eligible {
+        match monitor.observe(endpoint.is_headphone()) {
+            Transition::Appeared => {
+                // A fresh interval: a reconnect never replays immediately.
                 let interval = planner.random_interval();
                 state.on_endpoint_change(true, interval);
+                console.block();
                 println!("Headphones detected: {}", endpoint.name());
-                println!("Next event scheduled in {} seconds.", interval.as_secs());
-            } else {
-                state.on_endpoint_change(false, Duration::ZERO);
-                println!("Headphone disconnected. Scheduler paused.");
-                initial_wait_printed = true;
+                println!("Next event scheduled in {}.", describe_wait(interval));
             }
-            last_eligible = eligible;
-            // The interval counts from the moment the change was detected, not
-            // from the start of the poll cycle that observed it.
-            continue;
-        } else if !eligible && !initial_wait_printed {
-            println!("No recognized headphone endpoint. Waiting...");
-            initial_wait_printed = true;
+            Transition::Disappeared => {
+                // The pending event, if any, is cancelled.
+                state.on_endpoint_change(false, Duration::ZERO);
+                console.block();
+                println!("Headphone disconnected. Scheduler paused.");
+            }
+            Transition::Unchanged {
+                first_observation: true,
+            } => {
+                console.block();
+                println!("No recognized headphone endpoint. Waiting...");
+            }
+            Transition::Unchanged {
+                first_observation: false,
+            } => {}
         }
 
-        match state.advance(elapsed) {
-            TimeAction::Fire => {
-                if state.phase() == Phase::Scheduled && eligible {
-                    let plan = match planner.plan_event() {
-                        Some(plan) => plan,
-                        None => {
-                            bail!("source recording is too short for the configured clip range");
-                        }
-                    };
-                    event_number += 1;
-                    let clip_ms = (plan.clip_frames as u64 * 1000) / clip.sample_rate as u64;
-                    let segment = clip.segment(plan.source_offset_frames, plan.clip_frames);
-                    let settings = PanSettings {
-                        pan_start: plan.pan.0,
-                        pan_end: plan.pan.1,
-                        volume: config.volume,
-                        fade_ms: config.fade_ms as u32,
-                    };
-                    println!(
-                        "Event #{}: {}, {} ms.",
-                        event_number,
-                        plan.pattern.label(),
-                        clip_ms
-                    );
+        // 2. Let one polling interval pass, then settle the countdown.
+        let elapsed = wait_poll(poll, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if state.advance(elapsed) != TimeAction::Fire {
+            continue;
+        }
 
-                    match audio::play_on_recognized_headphones_until(&segment, settings, stop) {
-                        Ok(()) => {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if device::current_default_endpoint().is_headphone() {
-                                let next = planner.random_interval();
-                                state.on_event_completed(next);
-                                println!("Next event scheduled in {} seconds.", next.as_secs());
-                            } else {
-                                state.on_endpoint_change(false, Duration::ZERO);
-                                last_eligible = false;
-                                initial_wait_printed = true;
-                                println!("Headphone disconnected. Scheduler paused.");
-                            }
-                        }
-                        Err(error) => {
-                            // Ctrl+C is a graceful stop, not a playback failure.
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            eprintln!("Playback failed: {error:#}");
-                            // Return to device monitoring; the endpoint may still
-                            // be present, in which case a fresh interval is armed.
-                            if device::current_default_endpoint().is_headphone() {
-                                let next = planner.random_interval();
-                                state.on_event_completed(next);
-                                println!("Next event scheduled in {} seconds.", next.as_secs());
-                            } else {
-                                state.on_endpoint_change(false, Duration::ZERO);
-                                last_eligible = false;
-                                initial_wait_printed = true;
-                                println!("Headphone disconnected. Scheduler paused.");
-                            }
-                        }
-                    }
-                }
-            }
-            TimeAction::None => {}
+        // 3. Play one event to completion.
+        let plan = planner
+            .plan_event()
+            .context("the planner could not produce an event for this source")?;
+        event_number += 1;
+        let segment = clip.segment(plan.source_offset_frames, plan.clip_frames);
+        let settings = PanSettings {
+            pan_start: plan.pan.0,
+            pan_end: plan.pan.1,
+            volume: config.volume,
+            fade_ms: config.fade_ms,
+        };
+        console.block();
+        println!(
+            "Event #{event_number}: {}, {} ms.",
+            plan.pattern.label(),
+            frames_to_ms(plan.clip_frames, clip.sample_rate)
+        );
+
+        let played = audio::play_on_recognized_headphones_until(&segment, settings, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(error) = &played {
+            // Not fatal: report it and go back to watching the endpoint.
+            eprintln!("Playback failed: {error:#}");
+        }
+
+        // 4. The next event is scheduled only if a recognized headphone is still the
+        // default output; a fresh interval starts from the end of this event.
+        if device::current_default_endpoint().is_headphone() {
+            let interval = planner.random_interval();
+            state.on_event_completed(interval);
+            println!("Next event scheduled in {}.", describe_wait(interval));
+        } else {
+            state.on_endpoint_change(false, Duration::ZERO);
+            monitor.mark_absent();
+            println!("Headphone disconnected. Scheduler paused.");
         }
     }
 
@@ -812,6 +1033,78 @@ mod tests {
 
     fn planner(seed: u64) -> EventPlanner {
         EventPlanner::new(config(), &synthetic_clip(15, 44100, 0.0), Rng::new(seed))
+            .expect("the default test configuration is valid")
+    }
+
+    // ---- configuration ----
+
+    fn with_edit(edit: impl FnOnce(&mut SchedulerConfig)) -> SchedulerConfig {
+        let mut value = config();
+        edit(&mut value);
+        value
+    }
+
+    #[test]
+    fn config_validation_accepts_the_documented_defaults() {
+        config().validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn config_validation_rejects_invalid_values_instead_of_clamping() {
+        let cases = [
+            (
+                "zero interval",
+                with_edit(|c| c.min_interval = Duration::ZERO),
+            ),
+            (
+                "max below min",
+                with_edit(|c| c.max_interval = Duration::from_secs(10)),
+            ),
+            ("zero min clip", with_edit(|c| c.min_clip_ms = 0)),
+            (
+                "max clip below min clip",
+                with_edit(|c| c.max_clip_ms = 100),
+            ),
+            ("zero poll", with_edit(|c| c.poll_ms = 0)),
+            (
+                "poll above the maximum",
+                with_edit(|c| c.poll_ms = MAX_POLL_MS + 1),
+            ),
+            (
+                "volume above the ceiling",
+                with_edit(|c| c.volume = MAX_VOLUME + 0.01),
+            ),
+            ("volume not a number", with_edit(|c| c.volume = f32::NAN)),
+            ("fade above the maximum", with_edit(|c| c.fade_ms = 251)),
+            (
+                "interval that cannot be represented",
+                with_edit(|c| c.max_interval = MAX_INTERVAL + Duration::from_secs(1)),
+            ),
+        ];
+        for (name, case) in cases {
+            assert!(case.validate().is_err(), "{name} was accepted: {case:?}");
+        }
+    }
+
+    #[test]
+    fn planner_rejects_a_clip_longer_than_the_source() {
+        let short = synthetic_clip(1, 44100, 0.0);
+        let error = EventPlanner::new(config(), &short, Rng::new(1))
+            .err()
+            .expect("a 1 s source cannot hold a 1.8 s clip");
+        assert!(
+            format!("{error}").contains("longer than the source"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn planner_rejects_an_empty_source() {
+        let empty = AudioClip {
+            sample_rate: 44100,
+            mono: Vec::new(),
+        };
+        assert!(EventPlanner::new(config(), &empty, Rng::new(1)).is_err());
     }
 
     // ---- device state ----
@@ -901,6 +1194,33 @@ mod tests {
     // ---- random scheduler ----
 
     #[test]
+    fn clip_lengths_stay_inside_the_configured_milliseconds_at_any_rate() {
+        // 11 025 Hz is the interesting one: 500 ms is 5512.5 frames, so truncation
+        // used to report 499 ms for a 500 ms request.
+        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, 48_000] {
+            let clip = synthetic_clip(15, rate, 0.0);
+            let mut planner = EventPlanner::new(config(), &clip, Rng::new(u64::from(rate)))
+                .expect("valid configuration");
+            let (min_frames, max_frames) = planner.clip_frame_range();
+            assert!(min_frames >= 1 && max_frames >= min_frames);
+            for _ in 0..500 {
+                let plan = planner.plan_event().expect("expected a plan");
+                let ms = frames_to_ms(plan.clip_frames, rate);
+                assert!(
+                    (500..=1800).contains(&ms),
+                    "{rate} Hz: {} frames is {ms} ms",
+                    plan.clip_frames
+                );
+                assert!(
+                    plan.clip_frames >= min_frames && plan.clip_frames <= max_frames,
+                    "{rate} Hz: {} outside {min_frames}..={max_frames}",
+                    plan.clip_frames
+                );
+            }
+        }
+    }
+
+    #[test]
     fn intervals_stay_within_bounds() {
         let mut planner = planner(0x1234_5678);
         let min = config().min_interval.as_millis() as u64;
@@ -917,7 +1237,8 @@ mod tests {
     #[test]
     fn clip_durations_stay_within_bounds() {
         let clip = synthetic_clip(15, 44100, 0.0);
-        let mut planner = EventPlanner::new(config(), &clip, Rng::new(0xDEAD_BEEF));
+        let mut planner =
+            EventPlanner::new(config(), &clip, Rng::new(0xDEAD_BEEF)).expect("valid configuration");
         let min_frames = (config().min_clip_ms * 44100 / 1000) as usize;
         let max_frames = (config().max_clip_ms * 44100 / 1000) as usize;
         for _ in 0..2000 {
@@ -933,7 +1254,8 @@ mod tests {
     #[test]
     fn segments_stay_inside_wav_frames() {
         let clip = synthetic_clip(15, 44100, 0.0);
-        let mut planner = EventPlanner::new(config(), &clip, Rng::new(0xCAFE));
+        let mut planner =
+            EventPlanner::new(config(), &clip, Rng::new(0xCAFE)).expect("valid configuration");
         for _ in 0..2000 {
             let plan = planner.plan_event().expect("expected a plan");
             assert!(
@@ -1021,12 +1343,215 @@ mod tests {
     }
 
     #[test]
-    fn simulation_never_overlaps_events() {
+    fn simulation_of_the_real_state_machine_is_clean() {
         let clip = synthetic_clip(15, 44100, 0.0);
-        let report = simulate(&config(), &clip, 1000, 0x5EED);
+        let report = simulate(&config(), &clip, 1000, 0x5EED).expect("valid configuration");
         assert_eq!(report.overlaps, 0);
         assert_eq!(report.invalid_plans, 0);
         assert_eq!(report.events, 1000);
+        assert_eq!(report.intervals_ms.count, 1000);
+        assert_eq!(report.clip_duration_ms.count, 1000);
+    }
+
+    #[test]
+    fn simulation_reports_a_countdown_that_fires_early_and_repeatedly() {
+        let clip = synthetic_clip(15, 44100, 0.0);
+        let report = simulate_timeline(&config(), &clip, 200, 0x0BAD_5EED, EagerCountdown)
+            .expect("valid configuration");
+        // Every interval is cut short...
+        assert!(
+            report.invalid_plans >= report.events,
+            "an early event was not reported: {} invalid for {} events",
+            report.invalid_plans,
+            report.events
+        );
+        // ...and the event is still due while it is playing, which is an overlap.
+        assert!(report.overlaps > 0, "an overlapping event was not reported");
+        assert_eq!(report.events, 200, "an eager countdown never stalls");
+    }
+
+    #[test]
+    fn simulation_reports_a_countdown_that_only_fires_early() {
+        let clip = synthetic_clip(15, 44100, 0.0);
+        let report = simulate_timeline(
+            &config(),
+            &clip,
+            200,
+            0x0BAD_5EED,
+            EarlyCountdown::default(),
+        )
+        .expect("valid configuration");
+        assert_eq!(report.events, 200);
+        assert_eq!(
+            report.invalid_plans, 200,
+            "every event fired before its interval; each one must be reported"
+        );
+        assert_eq!(
+            report.overlaps, 0,
+            "one due event per interval is no overlap"
+        );
+    }
+
+    #[test]
+    fn simulation_accepts_a_well_behaved_custom_countdown() {
+        // The real state machine, passed explicitly, must be as clean as through
+        // `simulate`: the timeline does not depend on how the countdown is supplied.
+        let clip = synthetic_clip(15, 44100, 0.0);
+        let report = simulate_timeline(&config(), &clip, 100, 0x600D, SchedulerState::new())
+            .expect("valid configuration");
+        assert_eq!(report.events, 100);
+        assert_eq!(report.invalid_plans, 0);
+        assert_eq!(report.overlaps, 0);
+    }
+
+    #[test]
+    fn simulation_gives_up_on_a_countdown_that_never_fires() {
+        // The wait bound keeps a stalled countdown from turning the simulation into
+        // an endless loop; the shortfall is reported and validation fails on it.
+        let clip = synthetic_clip(15, 44100, 0.0);
+        let report = simulate_timeline(&config(), &clip, 200, 0x5EED, StalledCountdown)
+            .expect("valid configuration");
+        assert_eq!(report.events, 0);
+        assert_eq!(report.invalid_plans, 1);
+        assert_eq!(report.overlaps, 0);
+    }
+
+    #[test]
+    fn simulation_is_deterministic_for_a_seed() {
+        let clip = synthetic_clip(15, 44100, 0.0);
+        let first = simulate(&config(), &clip, 300, 0xA11CE).expect("valid configuration");
+        let second = simulate(&config(), &clip, 300, 0xA11CE).expect("valid configuration");
+        assert_eq!(first.intervals_ms.mean, second.intervals_ms.mean);
+        assert_eq!(first.source_offset.mean, second.source_offset.mean);
+        assert_eq!(
+            first.pan_patterns.static_left,
+            second.pan_patterns.static_left
+        );
+
+        let other = simulate(&config(), &clip, 300, 0xB0B).expect("valid configuration");
+        assert_ne!(first.intervals_ms.mean, other.intervals_ms.mean);
+    }
+
+    #[test]
+    fn simulation_rejects_an_unsatisfiable_configuration() {
+        let clip = synthetic_clip(1, 44100, 0.0);
+        assert!(simulate(&config(), &clip, 10, 1).is_err());
+    }
+
+    #[test]
+    fn simulation_is_clean_at_a_rate_that_does_not_divide_1000() {
+        let clip = synthetic_clip(15, 11_025, 0.0);
+        let report = simulate(&config(), &clip, 1000, 0x5EED).expect("valid configuration");
+        assert_eq!(report.invalid_plans, 0);
+        assert_eq!(report.overlaps, 0);
+        assert!(report.clip_duration_ms.min >= 500.0);
+        assert!(report.clip_duration_ms.max <= 1800.0);
+        assert!(report.intervals_ms.min >= 30_000.0);
+        assert!(report.intervals_ms.max <= 150_000.0);
+    }
+
+    // ---- endpoint monitor ----
+
+    #[test]
+    fn endpoint_monitor_reports_each_transition_once() {
+        let mut monitor = EndpointMonitor::default();
+        assert!(matches!(
+            monitor.observe(false),
+            Transition::Unchanged {
+                first_observation: true
+            }
+        ));
+        assert!(matches!(
+            monitor.observe(false),
+            Transition::Unchanged {
+                first_observation: false
+            }
+        ));
+        assert!(matches!(monitor.observe(true), Transition::Appeared));
+        assert!(matches!(
+            monitor.observe(true),
+            Transition::Unchanged {
+                first_observation: false
+            }
+        ));
+        assert!(matches!(monitor.observe(false), Transition::Disappeared));
+        assert!(matches!(monitor.observe(true), Transition::Appeared));
+    }
+
+    #[test]
+    fn endpoint_monitor_treats_headphones_at_startup_as_an_appearance() {
+        let mut monitor = EndpointMonitor::default();
+        assert!(matches!(monitor.observe(true), Transition::Appeared));
+    }
+
+    #[test]
+    fn endpoint_monitor_marks_an_endpoint_found_gone_after_an_event() {
+        // The post-event check may find the endpoint gone before the next poll does.
+        // Recording it keeps the next poll from reporting "detected" twice.
+        let mut monitor = EndpointMonitor::default();
+        monitor.observe(true);
+        monitor.mark_absent();
+        assert!(matches!(
+            monitor.observe(false),
+            Transition::Unchanged {
+                first_observation: false
+            }
+        ));
+        assert!(matches!(monitor.observe(true), Transition::Appeared));
+    }
+
+    #[test]
+    fn waits_are_described_in_whole_seconds() {
+        assert_eq!(describe_wait(Duration::from_millis(500)), "1 second");
+        assert_eq!(describe_wait(Duration::from_millis(1_499)), "1 second");
+        assert_eq!(describe_wait(Duration::from_millis(1_500)), "2 seconds");
+        assert_eq!(describe_wait(Duration::from_secs(74)), "74 seconds");
+    }
+
+    /// A countdown that does not count: it is due as soon as it is armed and is due
+    /// again on every poll.
+    struct EagerCountdown;
+
+    impl Countdown for EagerCountdown {
+        fn advance(&mut self, _dt: Duration) -> TimeAction {
+            TimeAction::Fire
+        }
+
+        fn arm(&mut self, _interval: Duration) {}
+    }
+
+    /// A countdown that is due on the first poll after it is armed, then stays quiet
+    /// until it is armed again: early, but never twice for one interval.
+    #[derive(Default)]
+    struct EarlyCountdown {
+        due: bool,
+    }
+
+    impl Countdown for EarlyCountdown {
+        fn advance(&mut self, _dt: Duration) -> TimeAction {
+            if self.due {
+                self.due = false;
+                TimeAction::Fire
+            } else {
+                TimeAction::None
+            }
+        }
+
+        fn arm(&mut self, _interval: Duration) {
+            self.due = true;
+        }
+    }
+
+    /// A countdown that never fires, to show the timeline gives up instead of
+    /// waiting forever.
+    struct StalledCountdown;
+
+    impl Countdown for StalledCountdown {
+        fn advance(&mut self, _dt: Duration) -> TimeAction {
+            TimeAction::None
+        }
+
+        fn arm(&mut self, _interval: Duration) {}
     }
 
     #[test]
@@ -1035,7 +1560,8 @@ mod tests {
         // selected segment may lie entirely inside the silent region, which is
         // the guarantee that prevents randomly choosing silence.
         let clip = synthetic_clip(15, 44100, 0.5);
-        let mut planner = EventPlanner::new(config(), &clip, Rng::new(0x4242));
+        let mut planner =
+            EventPlanner::new(config(), &clip, Rng::new(0x4242)).expect("valid configuration");
         let silent_region_end = clip.mono.len() / 2;
         for _ in 0..500 {
             let plan = planner.plan_event().expect("expected a plan");
@@ -1065,7 +1591,8 @@ mod tests {
             sample_rate: 44100,
             mono,
         };
-        let mut planner = EventPlanner::new(config(), &clip, Rng::new(0xBEEF));
+        let mut planner =
+            EventPlanner::new(config(), &clip, Rng::new(0xBEEF)).expect("valid configuration");
         let silent_region_end = total * 2 / 5;
         for _ in 0..500 {
             let plan = planner.plan_event().expect("expected a plan");

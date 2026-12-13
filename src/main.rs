@@ -6,7 +6,11 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use squito::scheduler::{self, SchedulerConfig, DEFAULT_SIMULATION_SEED};
-use squito::{audio, device, pan::PanSettings};
+use squito::{
+    audio::{self, PlaybackEnd},
+    device,
+    pan::PanSettings,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -105,7 +109,7 @@ struct RunArgs {
     volume: f32,
     /// Fade-in and fade-out duration in milliseconds.
     #[arg(long, default_value_t = 12)]
-    fade_ms: u64,
+    fade_ms: u32,
     /// Deterministic seed for reproducible scheduling (testing only).
     #[arg(long)]
     seed: Option<u64>,
@@ -142,7 +146,7 @@ struct SimulateArgs {
     volume: f32,
     /// Fade-in and fade-out duration in milliseconds.
     #[arg(long, default_value_t = 12)]
-    fade_ms: u64,
+    fade_ms: u32,
 }
 
 fn settings(
@@ -176,7 +180,7 @@ fn scheduler_config(
     max_clip_ms: u64,
     poll_ms: u64,
     volume: f32,
-    fade_ms: u64,
+    fade_ms: u32,
 ) -> Result<SchedulerConfig> {
     let config = SchedulerConfig {
         min_interval: Duration::from_secs(min_interval),
@@ -191,15 +195,21 @@ fn scheduler_config(
     Ok(config)
 }
 
+/// One shared stop flag with the Ctrl+C handler registered once.
+///
+/// Only the commands that actually run until Ctrl+C (`play`, `run`) install the
+/// handler. The handler consumes every console control event on Windows, so a
+/// command that does not observe the flag would ignore Ctrl+C entirely.
+fn stop_flag() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))
+        .context("could not install Ctrl+C handler")?;
+    Ok(stop)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    // One shared stop flag for the whole process, registered once at startup.
-    // `run` and `play` both observe it; the scheduler reuses the same flag for
-    // every event so Ctrl+C interrupts both the waiting period and playback.
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
-    ctrlc::set_handler(move || stop_flag.store(true, Ordering::Relaxed))
-        .context("could not install Ctrl+C handler")?;
 
     match cli.command {
         Command::Devices => {
@@ -226,8 +236,25 @@ fn main() -> Result<()> {
                 args.volume,
                 args.fade_ms,
             )?;
+            let stop = stop_flag()?;
             match audio::play_on_recognized_headphones_until(&clip, config, &stop) {
-                Ok(()) => {}
+                Ok(report) => {
+                    println!(
+                        "Output: {} [{}]",
+                        report.endpoint_name, report.endpoint_type
+                    );
+                    println!(
+                        "Format: {:?}, {} channels, {} Hz",
+                        report.sample_format, report.channels, report.sample_rate
+                    );
+                    println!(
+                        "Playing {:.2} s",
+                        report.frames as f64 / f64::from(report.sample_rate)
+                    );
+                    if report.end == PlaybackEnd::Interrupted {
+                        println!("Stopping on Ctrl+C");
+                    }
+                }
                 Err(error) => {
                     if stop.load(Ordering::Relaxed) {
                         // Ctrl+C is a normal, graceful stop for the one-shot
@@ -267,8 +294,9 @@ fn main() -> Result<()> {
                 args.volume,
                 args.fade_ms,
             )?;
-            scheduler::validate_clip_range(&config, clip.sample_rate, clip.mono.len())?;
-
+            // The planner validates the configuration against the source and
+            // rejects one that cannot be satisfied.
+            let stop = stop_flag()?;
             scheduler::run(&config, &clip, &stop, args.seed)?;
         }
         Command::Simulate(args) => {
@@ -282,9 +310,8 @@ fn main() -> Result<()> {
                 args.volume,
                 args.fade_ms,
             )?;
-            scheduler::validate_clip_range(&config, clip.sample_rate, clip.mono.len())?;
 
-            let report = scheduler::simulate(&config, &clip, args.events, args.seed);
+            let report = scheduler::simulate(&config, &clip, args.events, args.seed)?;
             if let Some(parent) = args.output.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("could not create {}", parent.display()))?;

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Python mirror of Squito's scheduler.rs pure logic.
+"""Python mirror of Squito's scheduler planning logic.
 
 DEVELOPMENT AID ONLY. This is not part of CI or the distributable package.
 
-Reimplements splitmix64, EventPlanner, SchedulerState and the simulate loop to
-verify the deterministic behavior the Rust unit tests assert. It exists because
-the authoring environment has no Rust toolchain; when a toolchain is available
-`cargo test --all-targets` is the authoritative check and this mirror may drift.
-It is kept so the pure scheduling logic can be cross-checked without compiling.
+Reimplements splitmix64 and EventPlanner to verify the deterministic planning
+behavior the Rust unit tests assert. It exists because the authoring environment
+has no Rust toolchain on PATH; when one is available `cargo test --all-targets` is
+the authoritative check and this mirror may drift.
+
+Not mirrored here: the countdown timeline that `squito simulate` drives (early or
+repeated fires are caught in Rust unit tests), endpoint pinning, and the audio
+stream lifecycle. Those are covered only by the Rust tests.
 
 Run from the repository root:
 

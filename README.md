@@ -11,6 +11,8 @@ Squito uses CPAL's structured `DeviceDescription` metadata. On Windows, CPAL's W
 
 If the current default endpoint is not recognized, playback is refused (or the scheduler pauses). This avoids guessing from a generic USB/Bluetooth audio device name. `squito devices` prints the available output devices and their classification.
 
+When playback starts, the output stream is opened on the concrete endpoint that was classified, identified by its endpoint ID. CPAL's default-output handle follows the system default *role* if it changes; Squito does not, so an event can never be rerouted to an endpoint that was never classified (for example speakers).
+
 ## Commands
 
 ```powershell
@@ -36,7 +38,7 @@ If the current default endpoint is not recognized, playback is refused (or the s
 
 `--volume` is normalized digital amplitude and is limited to `0.20`; its default is `0.05` for `run` and `0.08` for `play`/`render`. This is not a calibrated sound-pressure limit: actual acoustic loudness depends on the endpoint, amplifier, and headphones. Start with the default and keep system/headphone volume low.
 
-`Ctrl+C` stops playback and the scheduler. Squito does not install a service, driver, startup entry, scheduled task, or hidden persistence mechanism.
+`Ctrl+C` stops playback and the scheduler. Only `play` and `run` install the Ctrl+C handler; the other commands keep the console default. Squito does not install a service, driver, startup entry, scheduled task, or hidden persistence mechanism.
 
 ## Continuous scheduler (`run`)
 
@@ -65,7 +67,7 @@ Invalid ranges are rejected rather than clamped. Behavior:
 4. When a recognized headphone appears again, a fresh interval starts. The scheduler never replays immediately just because an endpoint reconnects.
 5. Each event plays a randomized short segment of the source at a randomized stereo panning pattern, with equal-power panning and fade-in/fade-out envelopes to avoid clicks.
 
-Timing uses `std::time::Instant` (monotonic), never the wall clock. Scheduling, panning, and clip selection are deterministic and independent of real audio hardware, so they are covered by unit tests and the `simulate` command.
+Timing uses `std::time::Instant` (monotonic), never the wall clock. Scheduling, panning, and clip selection are deterministic and independent of real audio hardware, so they are covered by unit tests and the `simulate` command. The simulation drives the same state machine on a synthetic timeline and checks that a countdown fires only after its full interval and only once, which is what keeps events from overlapping.
 
 ## Randomized sound selection
 

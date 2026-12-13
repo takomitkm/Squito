@@ -30,6 +30,11 @@ Squito's acceptance path is deterministic and does not require a physical audio 
 | Scheduler randomness | Sweep direction | Left-to-right increases; right-to-left decreases |
 | Scheduler randomness | Repetition | Plans do not reuse a fixed interval or segment |
 | Scheduler randomness | Overlap | Events never overlap |
+| Scheduler timeline | Countdown | Fires only after the armed interval, exactly once |
+| Scheduler timeline | Injected early/repeated countdown (red calibration) | Reported as invalid plan / overlap |
+| Configuration | Zero interval, max below min, zero poll, volume above 0.20, fade above 250, clip longer than the source | Rejected, never clamped |
+| Endpoint monitor | Appear, disappear, reconnect | One state transition reported per change |
+| Playback endpoint | Default role changes mid-playback | Stream stays on the classified endpoint; it never follows the role |
 | Packaging | GitHub Actions | Windows x64 executable + source asset + WAV checks + scheduler report + JSON metrics ZIP |
 
 ## CI output
@@ -53,7 +58,7 @@ The JSON reports record sample rate, duration, frame count, per-channel RMS, pea
 
 - Synthetic `DeviceType` values test Squito's classifier logic, not whether every physical Windows driver reports correct endpoint metadata.
 - Offline PCM rendering validates channel data, not speakers, headphone transducers, acoustic loudness, or perceived spatial movement.
-- Scheduler simulation validates planning logic and the device-eligibility state machine, not real endpoint hot-plug events. The state transitions are driven deterministically in unit tests.
+- Scheduler simulation validates planning logic and the device-eligibility state machine, including the countdown timeline, not real endpoint hot-plug events. The state transitions are driven deterministically in unit tests.
 - CI compiles the Windows backend but does not open a real audio endpoint.
 - A later hardware pass is still needed for real WASAPI playback, driver-specific endpoint classification, and live hot-plug behavior.
 
