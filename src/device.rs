@@ -73,6 +73,65 @@ pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>> {
     Ok(result)
 }
 
+/// A snapshot of the current default output endpoint used by the scheduler's
+/// polling loop. This never fails: when no endpoint is available it reports an
+/// empty name and `is_headphone == false`, so the scheduler simply waits.
+#[derive(Debug, Clone)]
+pub struct CurrentEndpoint {
+    name: String,
+    kind: String,
+    is_headphone: bool,
+}
+
+impl CurrentEndpoint {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn is_headphone(&self) -> bool {
+        self.is_headphone
+    }
+}
+
+/// Query the current default output endpoint without requiring it to be
+/// recognized. The scheduler polls this every cycle.
+pub fn current_default_endpoint() -> CurrentEndpoint {
+    let host = cpal::default_host();
+    let device = match host.default_output_device() {
+        Some(device) => device,
+        None => {
+            return CurrentEndpoint {
+                name: String::new(),
+                kind: String::from("None"),
+                is_headphone: false,
+            }
+        }
+    };
+
+    let (name, kind, recognized) = match device.description() {
+        Ok(description) => (
+            description.name().to_owned(),
+            description.device_type().to_string(),
+            is_headphone_description(&description),
+        ),
+        Err(error) => {
+            let name = device.to_string();
+            let recognized = name_looks_like_headphones(&name);
+            (name, format!("Unknown ({error})"), recognized)
+        }
+    };
+
+    CurrentEndpoint {
+        name,
+        kind,
+        is_headphone: recognized,
+    }
+}
+
 pub fn recognized_default_headphone() -> Result<(Device, String, String)> {
     let host = cpal::default_host();
     let device = host

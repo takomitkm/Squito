@@ -20,4 +20,4 @@ git remote add origin https://github.com/takomitkm/Squito.git
 git push -u origin main
 ```
 
-The `Windows build and virtual audio validation` workflow runs on push, pull request, and manual dispatch. Its `Squito-windows-x64` artifact contains the executable, mosquito asset, four rendered WAV test files, and `validation.json`. Push a version tag such as `v0.1.0` to also publish the ZIP as a GitHub Release asset.
+The `Windows build and virtual audio validation` workflow runs on push, pull request, and manual dispatch. Its `Squito-windows-x64` artifact contains the executable, mosquito asset, four rendered WAV test files, `validation.json`, and the `scheduler-simulation.json` report. Push a version tag such as `v0.2.0` to also publish the ZIP as a GitHub Release asset.

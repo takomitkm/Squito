@@ -1,7 +1,11 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use squito::scheduler::{self, SchedulerConfig, DEFAULT_SIMULATION_SEED};
 use squito::{audio, device, pan::PanSettings};
 
 #[derive(Debug, Parser)]
@@ -23,6 +27,10 @@ enum Command {
     Play(AudioArgs),
     /// Render stereo WAV data offline without opening an audio device (for CI and virtual tests).
     Render(RenderArgs),
+    /// Run the continuous randomized scheduler until Ctrl+C.
+    Run(RunArgs),
+    /// Generate a deterministic scheduler simulation report without touching audio hardware.
+    Simulate(SimulateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -72,6 +80,71 @@ struct RenderArgs {
     fade_ms: u32,
 }
 
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Input WAV file.
+    #[arg(long, default_value = "assets/sounds/mosquito-whine.wav")]
+    file: PathBuf,
+    /// Minimum wait between events, in seconds.
+    #[arg(long, default_value_t = 30)]
+    min_interval: u64,
+    /// Maximum wait between events, in seconds.
+    #[arg(long, default_value_t = 150)]
+    max_interval: u64,
+    /// Minimum clip length, in milliseconds.
+    #[arg(long, default_value_t = 500)]
+    min_clip_ms: u64,
+    /// Maximum clip length, in milliseconds.
+    #[arg(long, default_value_t = 1800)]
+    max_clip_ms: u64,
+    /// Device polling interval, in milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    poll_ms: u64,
+    /// Master amplitude. Limited to 0.20; default is deliberately conservative.
+    #[arg(long, default_value_t = 0.05)]
+    volume: f32,
+    /// Fade-in and fade-out duration in milliseconds.
+    #[arg(long, default_value_t = 12)]
+    fade_ms: u64,
+    /// Deterministic seed for reproducible scheduling (testing only).
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct SimulateArgs {
+    /// Input WAV file.
+    #[arg(long, default_value = "assets/sounds/mosquito-whine.wav")]
+    file: PathBuf,
+    /// Number of event plans to generate.
+    #[arg(long, default_value_t = 1000)]
+    events: u64,
+    /// Output JSON report path.
+    #[arg(long, default_value = "test-output/scheduler-simulation.json")]
+    output: PathBuf,
+    /// Deterministic seed for reproducible reports.
+    #[arg(long, default_value_t = DEFAULT_SIMULATION_SEED)]
+    seed: u64,
+    /// Minimum wait between events, in seconds.
+    #[arg(long, default_value_t = 30)]
+    min_interval: u64,
+    /// Maximum wait between events, in seconds.
+    #[arg(long, default_value_t = 150)]
+    max_interval: u64,
+    /// Minimum clip length, in milliseconds.
+    #[arg(long, default_value_t = 500)]
+    min_clip_ms: u64,
+    /// Maximum clip length, in milliseconds.
+    #[arg(long, default_value_t = 1800)]
+    max_clip_ms: u64,
+    /// Master amplitude. Limited to 0.20; default is deliberately conservative.
+    #[arg(long, default_value_t = 0.05)]
+    volume: f32,
+    /// Fade-in and fade-out duration in milliseconds.
+    #[arg(long, default_value_t = 12)]
+    fade_ms: u64,
+}
+
 fn settings(
     pan: f32,
     pan_start: Option<f32>,
@@ -96,8 +169,30 @@ fn settings(
     Ok(settings)
 }
 
+fn scheduler_config(min_interval: u64, max_interval: u64, min_clip_ms: u64, max_clip_ms: u64, poll_ms: u64, volume: f32, fade_ms: u64) -> Result<SchedulerConfig> {
+    let config = SchedulerConfig {
+        min_interval: Duration::from_secs(min_interval),
+        max_interval: Duration::from_secs(max_interval),
+        min_clip_ms,
+        max_clip_ms,
+        poll_ms,
+        volume,
+        fade_ms,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // One shared stop flag for the whole process, registered once at startup.
+    // `run` and `play` both observe it; the scheduler reuses the same flag for
+    // every event so Ctrl+C interrupts both the waiting period and playback.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || stop_flag.store(true, Ordering::Relaxed))
+        .context("could not install Ctrl+C handler")?;
+
     match cli.command {
         Command::Devices => {
             let devices = device::list_output_devices()?;
@@ -123,7 +218,18 @@ fn main() -> Result<()> {
                 args.volume,
                 args.fade_ms,
             )?;
-            audio::play_on_recognized_headphones(&clip, config)?;
+            match audio::play_on_recognized_headphones_until(&clip, config, &stop) {
+                Ok(()) => {}
+                Err(error) => {
+                    if stop.load(Ordering::Relaxed) {
+                        // Ctrl+C is a normal, graceful stop for the one-shot
+                        // command too; it is not a playback failure.
+                        println!("Stopping on Ctrl+C");
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Command::Render(args) => {
             let clip = audio::load_wav(&args.file)?;
@@ -141,6 +247,45 @@ fn main() -> Result<()> {
                 clip.sample_rate,
                 args.output.display()
             );
+        }
+        Command::Run(args) => {
+            let clip = audio::load_wav(&args.file)?;
+            let config = scheduler_config(
+                args.min_interval,
+                args.max_interval,
+                args.min_clip_ms,
+                args.max_clip_ms,
+                args.poll_ms,
+                args.volume,
+                args.fade_ms,
+            )?;
+            scheduler::validate_clip_range(&config, clip.sample_rate, clip.mono.len())?;
+
+            scheduler::run(&config, &clip, &stop, args.seed)?;
+        }
+        Command::Simulate(args) => {
+            let clip = audio::load_wav(&args.file)?;
+            let config = scheduler_config(
+                args.min_interval,
+                args.max_interval,
+                args.min_clip_ms,
+                args.max_clip_ms,
+                1000,
+                args.volume,
+                args.fade_ms,
+            )?;
+            scheduler::validate_clip_range(&config, clip.sample_rate, clip.mono.len())?;
+
+            let report = scheduler::simulate(&config, &clip, args.events, args.seed);
+            if let Some(parent) = args.output.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("could not create {}", parent.display()))?;
+            }
+            let json = serde_json::to_string_pretty(&report)
+                .context("could not serialize simulation report")?;
+            std::fs::write(&args.output, json)
+                .with_context(|| format!("could not write {}", args.output.display()))?;
+            println!("Wrote scheduler simulation report to {}", args.output.display());
         }
     }
     Ok(())

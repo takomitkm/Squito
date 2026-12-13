@@ -1,8 +1,6 @@
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +14,20 @@ use crate::pan::{render_stereo, resample_linear, PanSettings};
 pub struct AudioClip {
     pub sample_rate: u32,
     pub mono: Vec<f32>,
+}
+
+impl AudioClip {
+    /// Extract a PCM segment starting at `start_frames` with `frames` length,
+    /// preserving the original sample rate. The caller must ensure the range is
+    /// inside the source; this is clamped defensively but never extends it.
+    pub fn segment(&self, start_frames: usize, frames: usize) -> AudioClip {
+        let start = start_frames.min(self.mono.len());
+        let end = (start + frames).min(self.mono.len());
+        AudioClip {
+            sample_rate: self.sample_rate,
+            mono: self.mono[start..end].to_vec(),
+        }
+    }
 }
 
 pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip> {
@@ -99,8 +111,23 @@ fn float_to_i16(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 
-pub fn play_on_recognized_headphones(clip: &AudioClip, settings: PanSettings) -> Result<()> {
+/// Play `clip` once through the current default output, provided it is positively
+/// identified as headphones/headset. `stop` is the process-wide shared stop flag:
+/// the caller registers the Ctrl+C handler once at startup and passes the same
+/// flag to every event. This function never installs a handler itself and never
+/// blocks on a device that is removed mid-playback.
+///
+/// A failed or interrupted playback attempt returns `Err`, which the continuous
+/// scheduler treats as "return to device monitoring" rather than crashing.
+pub fn play_on_recognized_headphones_until(
+    clip: &AudioClip,
+    settings: PanSettings,
+    stop: &AtomicBool,
+) -> Result<()> {
     settings.validate()?;
+    if clip.mono.is_empty() {
+        bail!("clip contains no audio samples");
+    }
     let (device, name, kind) = recognized_default_headphone()?;
     let supported = device
         .default_output_config()
@@ -123,11 +150,6 @@ pub fn play_on_recognized_headphones(clip: &AudioClip, settings: PanSettings) ->
     );
     println!("Playing {:.2} s", frames.len() as f64 / output_rate as f64);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_handler = Arc::clone(&stop);
-    ctrlc::set_handler(move || stop_handler.store(true, Ordering::Relaxed))
-        .context("could not install Ctrl+C handler")?;
-
     match supported.sample_format() {
         SampleFormat::F32 => run_output::<f32>(&device, &config, channels, frames, stop),
         SampleFormat::I16 => run_output::<i16>(&device, &config, channels, frames, stop),
@@ -141,7 +163,7 @@ fn run_output<T>(
     config: &StreamConfig,
     channels: usize,
     frames: Vec<[f32; 2]>,
-    stop: Arc<AtomicBool>,
+    stop: &AtomicBool,
 ) -> Result<()>
 where
     T: SizedSample + FromSample<f32>,
@@ -150,7 +172,12 @@ where
     let cursor = Arc::new(AtomicUsize::new(0));
     let callback_cursor = Arc::clone(&cursor);
     let callback_frames = frames;
-    let error_callback = |error| eprintln!("Audio stream error: {error}");
+    let failed = Arc::new(AtomicBool::new(false));
+    let callback_failed = Arc::clone(&failed);
+    let error_callback = move |error| {
+        eprintln!("Audio stream error: {error}");
+        callback_failed.store(true, Ordering::Relaxed);
+    };
 
     let stream = device.build_output_stream(
         *config,
@@ -179,12 +206,20 @@ where
     )?;
 
     stream.play()?;
-    while cursor.load(Ordering::Relaxed) < total_frames && !stop.load(Ordering::Relaxed) {
+    while cursor.load(Ordering::Relaxed) < total_frames
+        && !stop.load(Ordering::Relaxed)
+        && !failed.load(Ordering::Relaxed)
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if stop.load(Ordering::Relaxed) {
-        println!("Stopping on Ctrl+C");
+    let interrupted = stop.load(Ordering::Relaxed);
+    let stream_failed = failed.load(Ordering::Relaxed);
+    let _ = stream.pause();
+    if interrupted {
+        bail!("playback interrupted by Ctrl+C");
     }
-    stream.pause()?;
+    if stream_failed {
+        bail!("output stream failed before playback completed");
+    }
     Ok(())
 }
