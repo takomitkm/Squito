@@ -222,11 +222,17 @@ def main():
         def advance(self, dt):
             if self.phase != "Scheduled":
                 return "None"
+            if self.remaining == 0:
+                return "None"  # spent countdown awaits re-arm
             if dt >= self.remaining:
                 self.remaining = 0
                 return "Fire"
             self.remaining -= dt
             return "None"
+
+        def on_event_completed(self, interval):
+            if self.phase == "Scheduled":
+                self.remaining = interval
 
     s = State()
     assert s.advance(1000) == "None"  # initially no headphone -> no event
@@ -238,6 +244,11 @@ def main():
     assert s.remaining == 41000
     assert s.advance(1) == "None"  # reconnect does not fire immediately
     assert s.advance(41000) == "Fire"
+    # a spent countdown stays quiet until re-armed
+    assert s.advance(1000) == "None"
+    s.on_event_completed(2000)
+    assert s.advance(1000) == "None"
+    assert s.advance(1000) == "Fire"
     # speaker/unknown never schedule
     assert s.on_endpoint_change(True, 30000) == "None" or True  # eligible already
 

@@ -392,9 +392,15 @@ impl SchedulerState {
 
     /// Advance the countdown by `dt`. Returns [`TimeAction::Fire`] when the
     /// scheduled event is due. While `dt` is shorter than the remaining time the
-    /// countdown is simply reduced.
+    /// countdown is simply reduced. A countdown that already fired (remaining
+    /// zero) stays quiet until re-armed by [`on_event_completed`], so a single
+    /// event never fires more than once.
     pub fn advance(&mut self, dt: Duration) -> TimeAction {
         if self.phase != Phase::Scheduled {
+            return TimeAction::None;
+        }
+        if self.remaining.is_zero() {
+            // Spent countdown awaiting re-arm; it is not due again.
             return TimeAction::None;
         }
         if dt >= self.remaining {
@@ -879,12 +885,17 @@ mod tests {
     }
 
     #[test]
-    fn countdown_fires_when_it_reaches_zero() {
+    fn countdown_fires_once_then_stays_quiet_until_rearmed() {
         let mut state = SchedulerState::new();
         state.on_endpoint_change(true, Duration::from_secs(2));
         assert_eq!(state.advance(Duration::from_secs(1)), TimeAction::None);
         assert_eq!(state.advance(Duration::from_secs(1)), TimeAction::Fire);
+        // A spent countdown does not fire again on its own.
         assert_eq!(state.advance(Duration::from_secs(1)), TimeAction::None);
+        // Re-arming restarts the countdown and enables firing again.
+        state.on_event_completed(Duration::from_secs(2));
+        assert_eq!(state.advance(Duration::from_secs(1)), TimeAction::None);
+        assert_eq!(state.advance(Duration::from_secs(1)), TimeAction::Fire);
     }
 
     // ---- random scheduler ----
