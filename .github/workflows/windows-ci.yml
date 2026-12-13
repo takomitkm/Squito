@@ -96,3 +96,8 @@ jobs:
         with:
           files: dist/Squito-windows-x64.zip
           generate_release_notes: true
+          body: |
+            ## License
+
+            - **Squito program code** (the `Squito.exe` binary and this repository's source): licensed under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) — see `LICENSE`.
+            - **Bundled mosquito recording** (`assets/sounds/mosquito-whine.wav`): a [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0) work by [Vega16](https://commons.wikimedia.org/wiki/User:Vega16) via Wikimedia Commons. Attribution and the license notice must be preserved on any redistribution of this package — see `ASSETS.md`.
