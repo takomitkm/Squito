@@ -60,6 +60,17 @@ jobs:
       - name: Validate WAV channel data
         run: python scripts/validate_outputs.py --directory test-output --report test-output/validation.json
 
+      - name: Generate scheduler simulation report
+        shell: pwsh
+        run: |
+          $exe = '.\target\x86_64-pc-windows-msvc\release\squito.exe'
+          New-Item -ItemType Directory -Force -Path test-output | Out-Null
+          & $exe simulate --file assets/sounds/mosquito-whine.wav --events 1000 --output test-output/scheduler-simulation.json
+          if ($LASTEXITCODE -ne 0) { throw 'Scheduler simulation failed' }
+
+      - name: Validate scheduler simulation report
+        run: python scripts/validate_simulation.py --report test-output/scheduler-simulation.json --events 1000
+
       - name: Assemble distributable package
         shell: pwsh
         run: |
@@ -68,7 +79,7 @@ jobs:
           Copy-Item 'target/x86_64-pc-windows-msvc/release/squito.exe' "$package/Squito.exe"
           Copy-Item 'assets/sounds/mosquito-whine.wav' "$package/assets/sounds/mosquito-whine.wav"
           Copy-Item README.md, LICENSE, ASSETS.md "$package/"
-          Copy-Item test-output/*.wav, test-output/validation.json "$package/validation/"
+          Copy-Item test-output/*.wav, test-output/validation.json, test-output/scheduler-simulation.json "$package/validation/"
           Compress-Archive -Path "$package/*" -DestinationPath 'dist/Squito-windows-x64.zip' -Force
 
       - name: Upload Windows build and virtual test outputs
