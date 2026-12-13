@@ -3,7 +3,7 @@ name = "squito"
 version = "0.2.0"
 edition = "2021"
 description = "A minimal headless stereo audio player with best-effort headphone recognition"
-license = "MIT"
+license = "CC0-1.0"
 readme = "README.md"
 
 [dependencies]
