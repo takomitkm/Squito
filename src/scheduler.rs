@@ -90,7 +90,11 @@ impl SchedulerConfig {
 /// Ensure the configured maximum clip fits inside the source recording, so the
 /// planner can always produce a valid event plan. This rejects a configuration
 /// that cannot be satisfied instead of silently clamping it.
-pub fn validate_clip_range(config: &SchedulerConfig, sample_rate: u32, source_len: usize) -> Result<()> {
+pub fn validate_clip_range(
+    config: &SchedulerConfig,
+    sample_rate: u32,
+    source_len: usize,
+) -> Result<()> {
     let max_frames = (config.max_clip_ms as u64 * sample_rate as u64) / 1000;
     if max_frames as usize > source_len {
         bail!(
@@ -299,7 +303,9 @@ impl EventPlanner {
         if min_frames > self.source_len {
             return None;
         }
-        let clip_frames = self.rng.range_inclusive(min_frames as u64, max_frames as u64) as usize;
+        let clip_frames =
+            self.rng
+                .range_inclusive(min_frames as u64, max_frames as u64) as usize;
         let source_offset_frames = self.pick_source_offset(clip_frames)?;
         let pattern = PanPattern::random(&mut self.rng);
         let pan = pattern.trajectory(&mut self.rng);
@@ -509,7 +515,12 @@ fn stats(values: &[u64]) -> Stats {
 
 /// Generate `events` deterministic event plans and summarize them. This opens no
 /// audio device and never blocks on real time, so it can run in CI.
-pub fn simulate(config: &SchedulerConfig, clip: &AudioClip, events: u64, seed: u64) -> SimulationReport {
+pub fn simulate(
+    config: &SchedulerConfig,
+    clip: &AudioClip,
+    events: u64,
+    seed: u64,
+) -> SimulationReport {
     let mut planner = EventPlanner::new(config.clone(), clip, Rng::new(seed));
 
     let mut intervals_ms = Vec::with_capacity(events as usize);
@@ -706,7 +717,12 @@ pub fn run(
                         volume: config.volume,
                         fade_ms: config.fade_ms as u32,
                     };
-                    println!("Event #{}: {}, {} ms.", event_number, plan.pattern.label(), clip_ms);
+                    println!(
+                        "Event #{}: {}, {} ms.",
+                        event_number,
+                        plan.pattern.label(),
+                        clip_ms
+                    );
 
                     match audio::play_on_recognized_headphones_until(&segment, settings, stop) {
                         Ok(()) => {
@@ -782,7 +798,10 @@ mod tests {
             let amp = if frac >= loud_from { 0.6 } else { 0.01 };
             mono.push(amp * (i as f32 * 0.05).sin());
         }
-        AudioClip { sample_rate: rate, mono }
+        AudioClip {
+            sample_rate: rate,
+            mono,
+        }
     }
 
     fn planner(seed: u64) -> EventPlanner {
@@ -877,7 +896,10 @@ mod tests {
         let max = config().max_interval.as_millis() as u64;
         for _ in 0..2000 {
             let ms = planner.random_interval().as_millis() as u64;
-            assert!(ms >= min && ms <= max, "interval {ms} outside [{min}, {max}]");
+            assert!(
+                ms >= min && ms <= max,
+                "interval {ms} outside [{min}, {max}]"
+            );
         }
     }
 
@@ -918,7 +940,11 @@ mod tests {
         let mut planner = planner(0xF00D);
         for _ in 0..2000 {
             let plan = planner.plan_event().expect("expected a plan");
-            assert!((-1.0..=1.0).contains(&plan.pan.0), "start pan {}", plan.pan.0);
+            assert!(
+                (-1.0..=1.0).contains(&plan.pan.0),
+                "start pan {}",
+                plan.pan.0
+            );
             assert!((-1.0..=1.0).contains(&plan.pan.1), "end pan {}", plan.pan.1);
         }
     }
@@ -938,7 +964,10 @@ mod tests {
             };
             seen[idx] = true;
         }
-        assert!(seen.iter().all(|&s| s), "not all pan patterns generated: {seen:?}");
+        assert!(
+            seen.iter().all(|&s| s),
+            "not all pan patterns generated: {seen:?}"
+        );
     }
 
     #[test]
@@ -946,9 +975,15 @@ mod tests {
         let mut rng = Rng::new(0xABCD);
         for _ in 0..500 {
             let (start, end) = PanPattern::LeftToRight.trajectory(&mut rng);
-            assert!(start < end, "left-to-right must increase, got {start} -> {end}");
+            assert!(
+                start < end,
+                "left-to-right must increase, got {start} -> {end}"
+            );
             let (start, end) = PanPattern::RightToLeft.trajectory(&mut rng);
-            assert!(start > end, "right-to-left must decrease, got {start} -> {end}");
+            assert!(
+                start > end,
+                "right-to-left must decrease, got {start} -> {end}"
+            );
         }
     }
 
@@ -962,8 +997,16 @@ mod tests {
             offsets.insert(plan.source_offset_frames);
             intervals.insert(planner.random_interval().as_millis() as u64);
         }
-        assert!(offsets.len() > 100, "source offsets are not varying: {}", offsets.len());
-        assert!(intervals.len() > 100, "intervals are not varying: {}", intervals.len());
+        assert!(
+            offsets.len() > 100,
+            "source offsets are not varying: {}",
+            offsets.len()
+        );
+        assert!(
+            intervals.len() > 100,
+            "intervals are not varying: {}",
+            intervals.len()
+        );
     }
 
     #[test]

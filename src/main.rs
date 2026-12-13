@@ -169,7 +169,15 @@ fn settings(
     Ok(settings)
 }
 
-fn scheduler_config(min_interval: u64, max_interval: u64, min_clip_ms: u64, max_clip_ms: u64, poll_ms: u64, volume: f32, fade_ms: u64) -> Result<SchedulerConfig> {
+fn scheduler_config(
+    min_interval: u64,
+    max_interval: u64,
+    min_clip_ms: u64,
+    max_clip_ms: u64,
+    poll_ms: u64,
+    volume: f32,
+    fade_ms: u64,
+) -> Result<SchedulerConfig> {
     let config = SchedulerConfig {
         min_interval: Duration::from_secs(min_interval),
         max_interval: Duration::from_secs(max_interval),
@@ -285,7 +293,10 @@ fn main() -> Result<()> {
                 .context("could not serialize simulation report")?;
             std::fs::write(&args.output, json)
                 .with_context(|| format!("could not write {}", args.output.display()))?;
-            println!("Wrote scheduler simulation report to {}", args.output.display());
+            println!(
+                "Wrote scheduler simulation report to {}",
+                args.output.display()
+            );
         }
     }
     Ok(())
